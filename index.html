@@ -94,11 +94,16 @@ async function upcomingLoad(){
  const end=new Date(start);end.setDate(end.getDate()+Number($('upRange').value));end.setHours(23,59,59,999);
  const groups=l.includes('college')?['&groups=80','&groups=81']:[''];
  const queries=[];
- for(let d=new Date(start);d<=end;){const last=new Date(d);last.setDate(last.getDate()+2);if(last>end)last.setTime(end.getTime());
- const dates=compactDate(d)===compactDate(last)?compactDate(d):compactDate(d)+'-'+compactDate(last);
- for(const g of groups)queries.push(l+'/scoreboard?limit=200&dates='+dates+g);
- d=new Date(last);d.setDate(d.getDate()+1);d.setHours(0,0,0,0);}
- let cursor=0,done=0,failed=0,retries=0;const found=new Map();
+ for(let d=new Date(start);d<=end;d.setDate(d.getDate()+1)){
+ const date=compactDate(d);
+ for(const g of groups)queries.push(l+'/scoreboard?limit=200&dates='+date+g);
+ }
+ let cursor=0,done=0,failed=0,retries=0,cached=0,stale=0;const found=new Map(),errors=new Map();
+ const cacheKey='sideline-schedules-v2';
+ const cache=get(cacheKey,{})||{};
+ const ttl=15*60*1000;
+ for(const k of Object.keys(cache)){if(!cache[k]?.at||Date.now()-cache[k].at>24*60*60*1000)delete cache[k];}
+ const force=arguments[0]?.type==='click';
  const fallback='<p><a href="https://www.espn.com/'+pathFor(l)+'/schedule" target="_blank" rel="noopener">View full ESPN schedule ↗</a></p>';
  function render(){
  if(n!==upReq)return;
@@ -111,22 +116,39 @@ async function upcomingLoad(){
  return '<button class="card match-button" data-game="'+esc(e.id)+'"><div class="game-label">'+esc(time)+'</div>'+c.competitors.map(t=>'<div class="teamline"><span>'+logo(t.team)+esc(t.team?.displayName||t.team?.name||'TBD')+'</span></div>').join('')+'<p class="small">Matchup preview & prediction →</p></button>';
  }).join('')+'</div></div>').join('');
  }
- function progress(){if(n===upReq)status.textContent='Loading '+leagueNames[l]+' schedule… '+done+'/'+queries.length+' batches checked · '+found.size+' games found'+(retries?' · Retrying failed requests':'');}
- progress();
- async function worker(){while(n===upReq&&cursor<queries.length){const q=queries[cursor++];let ok=false;
- for(let attempt=0;attempt<2&&n===upReq;attempt++){
- try{const data=await api(q);if(n!==upReq)return;if(!Array.isArray(data.events))throw Error('Invalid schedule response');
- for(const e of data.events){const c=e.competitions?.[0],s=e.status?.type||c?.status?.type||{},date=new Date(e.date),name=String(s.name||'').toUpperCase();
+ function progress(){if(n===upReq)status.textContent='Loading '+leagueNames[l]+' · '+done+'/'+queries.length+' date feeds checked · '+found.size+' games found'+(cached?' · '+cached+' cached':'')+(retries?' · '+retries+' retries':'');}
+ function ingest(events){
+ for(const e of events){const c=e.competitions?.[0],s=e.status?.type||c?.status?.type||{},date=new Date(e.date),name=String(s.name||'').toUpperCase();
  if(!e.id||!c?.competitors||c.competitors.length<2||!Number.isFinite(date.getTime())||date<start||date>end||s.completed||['in','post'].includes(s.state)||/CANCEL|POSTPON|SUSPEND|FINAL/.test(name))continue;
- if(s.state==='pre'||(date>=now&&(!s.state||/SCHEDULED|TBD/.test(name))))found.set(String(e.id),e);}
- ok=true;break;}catch(err){if(attempt===0&&n===upReq){retries++;progress();await new Promise(resolve=>setTimeout(resolve,700));}}
- }
- if(n!==upReq)return;if(!ok)failed++;done++;progress();render();
+ if((s.state==='pre'&&date>=start)||(date>=now&&(!s.state||/SCHEDULED|TBD/.test(name))))found.set(String(e.id),e);
  }}
- await Promise.all(Array.from({length:Math.min(4,queries.length)},()=>worker()));
+ function explain(err){const m=String(err?.message||'Unknown error');if(err?.name==='AbortError')return 'Request timed out';if(/HTTP 429/.test(m))return 'ESPN rate limit (429)';if(/HTTP 403/.test(m))return 'ESPN denied access (403)';if(/HTTP 5/.test(m))return 'ESPN server error';if(/fetch|network|load failed/i.test(m))return 'Network or browser cross-origin restriction';return m;}
+ progress();
+ async function worker(){while(n===upReq&&cursor<queries.length){
+ const q=queries[cursor++],saved=cache[q];let ok=false,lastError;
+ if(!force&&saved&&Date.now()-saved.at<ttl&&Array.isArray(saved.events)){ingest(saved.events);cached++;ok=true;}
+ else{
+ const alternate='https://site.web.api.espn.com/apis/site/v2/sports/'+q;
+ for(const endpoint of [q,q,alternate]){
+ if(n!==upReq)return;
+ try{const data=await api(endpoint);if(n!==upReq)return;if(!Array.isArray(data.events))throw Error('Invalid schedule response');
+ ingest(data.events);cache[q]={at:Date.now(),events:data.events};ok=true;break;
+ }catch(err){lastError=err;retries++;progress();await new Promise(resolve=>setTimeout(resolve,500));}
+ }
+ }
+ if(n!==upReq)return;
+ if(!ok){failed++;const reason=explain(lastError);errors.set(reason,(errors.get(reason)||0)+1);
+ if(Array.isArray(saved?.events)){ingest(saved.events);stale++;}}
+ done++;progress();render();
+ }}
+ await Promise.all(Array.from({length:Math.min(3,queries.length)},()=>worker()));
+ if(n!==upReq)return;
+ // Retain a bounded cache; storage limits must not prevent rendering.
+ const entries=Object.entries(cache).sort((a,b)=>b[1].at-a[1].at).slice(0,140);
+ put(cacheKey,Object.fromEntries(entries));
  if(n!==upReq)return;render();
- status.textContent=upcomingEvents.length+' upcoming games · '+leagueNames[l]+(failed?' · '+failed+' schedule batches unavailable after retry; results may be incomplete':' · Schedule loaded');
- if(!upcomingEvents.length)list.innerHTML='<div class="card"><p>'+ (failed?'Some schedule requests failed even after retry. Refresh the schedule or check ESPN directly.':'No upcoming games were returned for this date range. Try another league or a longer range.')+'</p>'+fallback+'</div>';
+ status.textContent=upcomingEvents.length+' upcoming games · '+leagueNames[l]+(failed?' · '+failed+' date feeds failed: '+[...errors].map(([reason,count])=>reason+' ('+count+')').join('; ')+' · Results may be incomplete':' · Schedule loaded')+(cached?' · '+cached+' cached feeds':'')+(stale?' · '+stale+' older cached feeds used':'');
+ if(!upcomingEvents.length)list.innerHTML='<div class="card"><p>'+ (failed?'Some schedule requests failed after retries and an alternate ESPN host. Check the error details above, try a shorter date range, or open ESPN directly.':'No upcoming games were returned for this date range. Try another league or a longer range.')+'</p>'+fallback+'</div>';
  else if(failed)list.insertAdjacentHTML('beforeend',fallback);
 }
 function leaderCards(groups){return groups.map(g=>`<div class="card"><h3>${esc(g.team?.displayName||g.team?.name||'Team leaders')}</h3>${(g.leaders||[]).map(c=>(c.leaders||[]).slice(0,1).map(p=>`<div class="player-card">${urlSafe(p.athlete?.headshot?.href)?`<img src="${urlSafe(p.athlete.headshot.href)}" alt="">`:''}<div><strong>${esc(p.athlete?.displayName||p.athlete?.fullName||'Player')}</strong><div class="small">${esc(c.displayName||c.name)} · ${esc(p.displayValue??p.value)}</div></div></div>`).join('')).join('')||'<p class="small">No leaders supplied.</p>'}</div>`).join('')}
